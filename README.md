@@ -1,254 +1,229 @@
-# 🌆 Tuki
+<div align="center">
 
-A CLI agent that recommends your evening plan — order in or dine out — by reading your Google Calendar, checking the weather, and searching Swiggy for options. It **never** places an order or makes a booking automatically.
+# Tuki
 
-Built as a learning project showcasing clean MCP multi-server integration patterns with LangGraph + Groq.
+**Your evening, reasoned about — not automated.**
+
+Tuki reads your calendar, checks the weather, and searches Swiggy on your behalf to determine whether tonight is an order-in night or a dine-out night — then presents two or three concrete options. It never places an order. It never books a table. It recommends; you decide.
+
+[Quick Start](#quick-start) · [Architecture](#architecture) · [Adding a New MCP Server](#adding-a-new-mcp-server) · [Safety Model](#safety-model)
+
+</div>
 
 ---
 
-## Architecture at a glance
+## Why Tuki
 
-### System overview
+Most "AI assistant" demos either do nothing real (chat-only) or do too much (auto-booking things you never fully confirmed). Tuki is built deliberately in between: a multi-source reasoning agent — calendar, weather, and live restaurant/dineout data — that produces a genuinely useful recommendation, with hard technical guardrails preventing it from taking any real-world action on your behalf.
+
+It is also built to extend cleanly. Every capability Tuki has comes from an [MCP](https://modelcontextprotocol.io) server declared in a single configuration file. Adding a new data source — a reservation platform, a fitness tracker, a budgeting API — means adding one entry to that file. The agent, the LLM's available tools, and the safety layer all pick it up automatically, without any code changes.
+
+| Capability | Detail |
+|---|---|
+| Reasoning | Groq-hosted LLM plans the decision and explains its rationale |
+| Extensibility | New capabilities are added via configuration, not new code |
+| Calendar awareness | Reads actual free/busy state from Google Calendar |
+| Weather awareness | Live conditions via Open-Meteo |
+| Live options | Real Swiggy Food and Dineout search results |
+| Recommend-only | Three independent layers prevent any real order or booking |
+
+---
+
+## Architecture
+
+Tuki separates cleanly into three layers: the **interface** (CLI + LangGraph planner), the **integration layer** (a generic MCP registry that knows nothing about any specific service), and the **connected services** (whatever MCP servers happen to be configured). The planner only ever talks to the registry — never to a specific service — which is what makes the "add a server, change nothing else" claim actually hold.
+
+```mermaid
+flowchart TB
+    subgraph Interface["Interface Layer"]
+        direction LR
+        User["User\n(terminal)"]
+        CLI["CLI / REPL\nsrc/cli.py"]
+        User <--> CLI
+    end
+
+    subgraph Planning["Planning Layer"]
+        direction TB
+        Graph["LangGraph State Machine\nsrc/agent_graph.py"]
+        LLM["Groq LLM\nsrc/groq_llm.py"]
+        Graph <--> LLM
+    end
+
+    subgraph Integration["Integration Layer — generic, service-agnostic"]
+        direction TB
+        Registry["MCP Registry\nsrc/mcp_registry.py\n\nconnects servers, discovers tools\nroutes calls, unifies schema"]
+        Policy["Safety Policy\nsrc/tool_policy.py\n\ndiscovery-time filter\nexecution-time gate"]
+        Config["config/mcp_servers.json\nsingle source of truth for\nwhich services are connected"]
+        Registry --> Policy
+        Config -.defines.-> Registry
+    end
+
+    subgraph Services["Connected MCP Servers"]
+        direction TB
+        Cal["Google Calendar\n(stdio)"]
+        Wx["Weather\n(stdio)"]
+        Food["Swiggy Food\n(streamable-http)"]
+        Dineout["Swiggy Dineout\n(streamable-http)"]
+    end
+
+    CLI --> Graph
+    Graph -->|"get_tools() / call_tool()"| Registry
+    Registry <--> Cal
+    Registry <--> Wx
+    Registry <--> Food
+    Registry <--> Dineout
+
+    Graph -->|final recommendation| CLI
+```
+
+### Planning workflow
+
+Each request runs through a fixed four-step graph: gather context, decide a direction, search for concrete options, then summarize.
 
 ```mermaid
 flowchart LR
-    User(["👤 You\n(CLI)"])
-
-    subgraph Agent["Agent Process"]
-        CLI["cli.py\nREPL"]
-        Graph["agent_graph.py\nLangGraph"]
-        Registry["mcp_registry.py\nTool Registry"]
-        Groq["groq_llm.py\nGroq LLM"]
-        Policy["tool_policy.py\nDenylist"]
-    end
-
-    subgraph MCP_stdio["MCP — stdio transport"]
-        Cal["📅 Google Calendar\n@nspady/google-calendar-mcp"]
-        Wx["🌤 Weather\nmcp-weather-server"]
-    end
-
-    subgraph MCP_http["MCP — streamable-http transport"]
-        Food["🍔 Swiggy Food\nmcp.swiggy.com/food"]
-        Dineout["🍽 Swiggy Dineout\nmcp.swiggy.com/dineout"]
-    end
-
-    User -->|query| CLI
-    CLI -->|invoke| Graph
-    Graph -->|tool calls| Registry
-    Graph <-->|LLM reasoning| Groq
-    Registry -->|filter tools| Policy
-    Registry -->|stdio| Cal
-    Registry -->|stdio| Wx
-    Registry -->|HTTP + Bearer| Food
-    Registry -->|HTTP + Bearer| Dineout
-    Registry -->|recommendation| CLI
-    CLI -->|print| User
+    A(["start"]) --> B["fetch_context\ncalendar + weather,\nfetched in parallel"]
+    B --> C["decide_mode\nLLM selects a direction\nand states its reasoning"]
+    C -->|order_in| D["search_options\nquery the relevant\nconnected service"]
+    C -->|dine_out| D
+    C -->|stay_in| E["summarize\ncompose the final,\nconcrete recommendation"]
+    D --> E
+    E --> F(["end"])
 ```
 
-### LangGraph workflow
+### Project layout
 
-```mermaid
-flowchart TD
-    START(["▶ START"])
-    FC["fetch_context\nCalendar + Weather\nin parallel"]
-    DM["decide_mode\nGroq LLM picks:\norder_in / dine_out\nstay_in / needs_more_info"]
-    SO["search_options\nSwiggy Food or Dineout\ntool call"]
-    SR["summarize_recommendation\nGroq LLM writes\nfriendly plan"]
-    END(["⏹ END"])
-
-    START --> FC
-    FC --> DM
-    DM -->|order_in| SO
-    DM -->|dine_out| SO
-    DM -->|stay_in_no_order| SR
-    DM -->|needs_more_info| SR
-    SO --> SR
-    SR --> END
 ```
-
-### Project structure
-
-```mermaid
-graph TD
-    Root["📁 evening-concierge/"]
-
-    Root --> Config["📁 config/"]
-    Root --> Src["📁 src/"]
-    Root --> Docs["📁 docs/"]
-    Root --> Main["main.py"]
-    Root --> Req["requirements.txt"]
-    Root --> Env[".env.example"]
-
-    Config --> JSON["mcp_servers.json\n⭐ only file to edit\nto add a new server"]
-
-    Src --> Registry["mcp_registry.py\nconnects servers\ndiscovers tools\nroutes calls"]
-    Src --> Policy["tool_policy.py\ndenylist enforcement"]
-    Src --> LLM["groq_llm.py\nGroq client"]
-    Src --> Graph["agent_graph.py\nLangGraph 4-node graph"]
-    Src --> CLI["cli.py\nREPL entrypoint"]
-
-    style JSON fill:#fffde7,stroke:#f9a825
+tuki/
+├── config/
+│   └── mcp_servers.json     the only file edited to add a capability
+├── src/
+│   ├── mcp_registry.py      connects servers, discovers tools, routes calls
+│   ├── tool_policy.py       the safety denylist
+│   ├── groq_llm.py          Groq client
+│   ├── agent_graph.py       the LangGraph workflow above
+│   └── cli.py               REPL
+├── main.py
+├── requirements.txt
+└── .env.example
 ```
-
-**Key design principle:** `agent_graph.py` never mentions a server by name. It finds tools by pattern (`"freebusy"`, `"search_restaurant"`) from a flat tool registry. Adding a new server requires only editing `config/mcp_servers.json`.
 
 ---
 
-## Quick start
-
-### 1. Clone and install
+## Quick Start
 
 ```bash
-cd evening-concierge
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+git clone <your-repo-url> tuki && cd tuki
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
+cp .env.example .env   # then fill it in — see below
+python main.py
 ```
 
-### 2. Copy and fill `.env`
+### Setting up each connected service
 
-```bash
-cp .env.example .env
-```
+<details>
+<summary><strong>Groq</strong> — required, powers the reasoning</summary>
 
-Then open `.env` and fill in each value (details per-server below).
+1. Get a key at [console.groq.com/keys](https://console.groq.com/keys).
+2. In `.env`: `GROQ_API_KEY=gsk_...`
 
-### 3. Set up each MCP server
+</details>
 
-#### 3a. Groq
+<details>
+<summary><strong>Google Calendar</strong> — read-only</summary>
 
-1. Go to [console.groq.com/keys](https://console.groq.com/keys) and create an API key.
-2. Set `GROQ_API_KEY=gsk_...` in `.env`.
-
-#### 3b. Google Calendar MCP (`@nspady/google-calendar-mcp`)
-
-This server runs via `npx` — Node.js is the only system dependency.
-
-**One-time Google Cloud setup:**
-
-1. Go to [console.cloud.google.com](https://console.cloud.google.com).
-2. Create a project (or use an existing one).
-3. Enable the **Google Calendar API** for that project.
-4. Go to **APIs & Services → Credentials → Create Credentials → OAuth 2.0 Client ID**.
-5. Choose **Desktop app** as the application type.
-6. Download the JSON file (e.g. `gcp_oauth_credentials.json`).
-7. Set the absolute path in `.env`:
+1. In [Google Cloud Console](https://console.cloud.google.com), create or select a project and enable the Calendar API.
+2. Go to APIs & Services → Credentials → Create Credentials → OAuth Client ID → Desktop app.
+3. Download the resulting JSON and reference it in `.env`:
    ```
-   GOOGLE_OAUTH_CREDENTIALS=/Users/you/gcp_oauth_credentials.json
+   GOOGLE_OAUTH_CREDENTIALS=/absolute/path/to/credentials.json
    ```
+4. The first run opens a browser for one-time consent; the token is cached afterward.
 
-**First run — browser auth flow:**
+Only `list-events`, `search-events`, `get-freebusy`, and `get-current-time` are exposed. Tuki cannot create, edit, or delete calendar entries.
 
-On the very first run, the MCP server will open a browser tab asking you to sign in with your Google account and grant Calendar read access. After approving, a token is cached locally and re-used on subsequent runs — you won't be asked again.
+</details>
 
-> **Note:** The `ENABLED_TOOLS` env var in `config/mcp_servers.json` restricts the calendar server to read-only tools: `list-events`, `search-events`, `get-freebusy`, `get-current-time`. No write tools are exposed.
-
-#### 3c. Weather MCP (`mcp-weather-server`)
-
-No API key needed — it uses [Open-Meteo](https://open-meteo.com/) (free, open data).
-
-Install the Python package:
+<details>
+<summary><strong>Weather</strong> — no key required</summary>
 
 ```bash
 pip install mcp-weather-server
 ```
 
-> **Note:** The exact package name on PyPI may vary slightly. If `mcp-weather-server` isn't found, try `mcp_weather_server` or search PyPI for the `isdaniel` package. Update `config/mcp_servers.json` → `args` if the module name differs.
-
-Set your default city in `.env`:
-
+Set a default city in `.env`:
 ```
-DEFAULT_CITY=Mumbai
+DEFAULT_CITY=Bengaluru
 ```
+Change it at any time with `city <name>` inside the REPL.
 
-You can also change city mid-session by typing `city <name>` in the REPL.
+</details>
 
-#### 3d. Swiggy Builders MCP
+<details>
+<summary><strong>Swiggy Builders MCP</strong></summary>
 
-> **Documented assumption:** The exact Swiggy MCP endpoint URLs and auth flow are based on the [Swiggy Builders documentation](https://mcp.swiggy.com/builders/docs/start/developer/). If the URLs differ from the defaults below, update `SWIGGY_FOOD_MCP_URL` and `SWIGGY_DINEOUT_MCP_URL` in `.env` — no code changes needed.
-
-**Pre-requisites:**
-
-1. Register at [mcp.swiggy.com](https://mcp.swiggy.com) as a developer.
-2. Note the exact MCP endpoint URLs for Food and Dineout from your dashboard.
-3. Set them in `.env`:
+1. Register at [mcp.swiggy.com/builders](https://mcp.swiggy.com/builders) and obtain your Food and Dineout MCP endpoint URLs.
+2. In `.env`:
    ```
    SWIGGY_FOOD_MCP_URL=https://mcp.swiggy.com/food/mcp
    SWIGGY_DINEOUT_MCP_URL=https://mcp.swiggy.com/dineout/mcp
    SWIGGY_PHONE=+91XXXXXXXXXX
    ```
+3. The first run triggers an interactive phone and OTP flow in the terminal. Tokens are cached to `.secrets/` (gitignored).
 
-**Phone + OTP auth flow (first run):**
+Any Swiggy tool capable of placing an order or confirming a booking is filtered out before the LLM ever sees it — see [Safety Model](#safety-model).
 
-On first run (or if the cached token expires), the agent will interactively prompt:
-
-```
-[swiggy_food] No cached token found. Starting interactive auth...
-[Swiggy Auth] Requesting OTP for +91XXXXXXXXXX ...
-  Enter the OTP you received:
-```
-
-Enter the OTP from your SMS. The token is saved to `.secrets/swiggy_food_token.json` (gitignored) and reused on subsequent runs.
-
-**Safety:** Any Swiggy tool whose name contains `place_order`, `checkout`, `add_to_cart`, `confirm`, `book`, or `reserve` is blocked at both discovery time (hidden from the LLM) and execution time (hard-blocked even if the LLM somehow requests it). See `src/tool_policy.py`.
+</details>
 
 ---
 
-## Running the agent
+## Using It
 
 ```bash
 python main.py
 ```
 
-Example session:
-
 ```
-  ╔══════════════════════════════════════════════════╗
-  ║        🌆  Evening Concierge  🌆                 ║
-  ╚══════════════════════════════════════════════════╝
+  Tuki
 
 Connecting to MCP servers:
-  ✓  calendar  OK (4 tools)
-  ✓  weather   OK (3 tools)
-  ✓  swiggy_food  OK (5 tools, 2 hidden by denylist)
-  ✓  swiggy_dineout  OK (4 tools, 1 hidden by denylist)
+  calendar        connected — 4 tools
+  weather         connected — 3 tools
+  swiggy_food     connected — 5 tools (2 withheld by policy)
+  swiggy_dineout  connected — 4 tools (1 withheld by policy)
 
 You: what should I do tonight?
 
-  ⟳  Thinking ...
+  [dine_out]
 
-  [DINE_OUT]
+  Clear, pleasant evening in Bengaluru, and your calendar is open after
+  7 PM. A few places worth considering:
 
-  It's a clear, pleasant evening in Mumbai — perfect for going out. Your
-  calendar shows you're free after 7 PM. Here are three options:
+  1. Toit — Indiranagar, brewpub with a lively atmosphere
+  2. Fatty Bao — Asian gastro-bar, good if you want something different
+  3. Truffles — casual, quick, consistently reliable
 
-  1. **Bastian** (Bandra) — seafood-forward menu, great for a relaxed dinner.
-  2. **The Bombay Canteen** (Lower Parel) — inventive Indian, buzzy atmosphere.
-  3. **Suzette** (Bandra) — French crêpes, lighter option if you want something easy.
-
-  Say 'go ahead' if you'd like help acting on this — I won't place any order or make any booking automatically.
+  Say "go ahead" if you'd like help taking this further — Tuki will not
+  book or order anything on its own regardless.
 ```
 
-**REPL commands:**
-
-| Input | Effect |
+| Command | Effect |
 |---|---|
-| Any question | Run the full planning graph |
-| `city <name>` | Update city for weather lookups |
-| `tools` | List all available (non-denylisted) tools |
-| `quit` / `exit` | Exit gracefully |
+| any question | runs the full planning graph |
+| `city <name>` | changes the weather lookup city |
+| `tools` | lists everything currently available to the agent |
+| `quit` / `exit` | shuts down cleanly, closing all MCP sessions |
 
-**Logging:**
-
-Set `LOG_LEVEL=DEBUG` in `.env` for verbose output including all tool calls and LLM prompts.
+Set `LOG_LEVEL=DEBUG` in `.env` to see every tool call and LLM prompt as it happens.
 
 ---
 
-## How to add a new MCP server
+## Adding a New MCP Server
 
-This is the whole point of the registry pattern. Here's a hypothetical example — adding an **OpenTable** MCP server for restaurant reservations:
+This is the central design goal of the project. To add, for example, an OpenTable integration:
 
-**Step 1 — Add an entry to `config/mcp_servers.json`:**
+**1. One block in `config/mcp_servers.json`:**
 
 ```json
 {
@@ -262,62 +237,41 @@ This is the whole point of the registry pattern. Here's a hypothetical example �
 }
 ```
 
-**Step 2 — Add the URL to `.env`:**
+**2. One line in `.env`:**
 
 ```
 OPENTABLE_MCP_URL=https://api.opentable.com/mcp
 ```
 
-**That's it.** No changes to `mcp_registry.py`, `agent_graph.py`, `tool_policy.py`, or `cli.py`.
-
-On next startup the registry will:
-1. Open a connection to the new server
-2. Call `list_tools()` automatically
-3. Filter out any denylisted tools
-4. Expose the rest to the LLM under prefixed names like `opentable__search_restaurants`
-
-The LangGraph graph finds tools by name patterns, so `opentable__search_restaurants` would naturally be picked up in the `search_options → dine_out` branch alongside the Swiggy dineout tools.
+That is the entire change. Nothing in `mcp_registry.py`, `agent_graph.py`, `tool_policy.py`, or `cli.py` is touched. On the next run, Tuki connects, discovers OpenTable's tools, filters the ones capable of taking action, and the LLM begins considering `opentable__search_restaurants` alongside Swiggy Dineout in the dine-out branch — automatically.
 
 ---
 
-## Safety design
+## Safety Model
 
-The "recommend-only" guarantee is enforced at three independent layers:
+Recommend-only is not a prompt-level suggestion — it is enforced independently at two structural layers plus the system prompt, so a prompt-injection attempt or a model mistake cannot result in a real order or booking.
 
 ```mermaid
-flowchart LR
-    MCP["MCP Server\n(all tools)"]
-    Filter["Layer 2\ntool_policy.py\nDenylist filter\nat discovery"]
-    LLM["Groq LLM\n(only sees\nallowed tools)"]
-    Gate["Layer 3\ncall_tool()\nHard block\nat execution"]
-    Prompt["Layer 1\nSystem prompt\nrecommend-only\ninstruction"]
-    Action["✅ Tool called\n(read-only only)"]
-    Blocked["🚫 Blocked\nValueError raised"]
+flowchart TB
+    MCP["MCP server exposes\nits full tool set"]
+    L1["Discovery-time filter\ntool_policy.py\n\ndenylisted tools are removed\nbefore the LLM ever sees them"]
+    LLM["Groq LLM\nreasons only over the\nremaining allowed tools"]
+    L2["Execution-time gate\ncall_tool()\n\nindependently re-checks every\ncall against the same denylist"]
+    Ok(["read-only call proceeds"])
+    Blocked(["blocked — error raised, no call made"])
 
-    MCP -->|all tools| Filter
-    Filter -->|allowed tools only| LLM
-    Prompt --> LLM
-    LLM -->|tool call request| Gate
-    Gate -->|passes denylist| Action
-    Gate -->|hits denylist| Blocked
-
-    style Blocked fill:#ffebee,stroke:#c62828
-    style Action fill:#e8f5e9,stroke:#2e7d32
-    style Filter fill:#fff3e0,stroke:#e65100
-    style Gate fill:#fff3e0,stroke:#e65100
+    MCP --> L1 --> LLM --> L2
+    L2 -->|clean| Ok
+    L2 -->|denylisted| Blocked
 ```
 
-| Layer | Mechanism |
-|---|---|
-| LLM system prompt | Instructs the model it is a recommendation-only agent |
-| Tool discovery | Denylisted tools are never included in the tool schema sent to the LLM |
-| Tool execution | `call_tool()` re-checks the denylist before invoking — even if the LLM somehow requests a blocked tool, it gets a hard error |
+- **System prompt** — the model is told plainly that it is a recommendation-only assistant.
+- **Discovery-time filter** — any tool matching a denylist pattern is removed before it is ever included in the schema sent to the LLM.
+- **Execution-time gate** — every tool call is independently re-checked against the same denylist immediately before invocation, so even a tool that slipped through discovery is still blocked.
 
-The global denylist (in `tool_policy.py`) blocks any tool whose name contains: `order`, `checkout`, `book`, `reserve`, `pay`, `confirm`, `cancel`, `delete`, `purchase`, `buy`, `submit`.
+The global denylist blocks any tool name containing: `order`, `checkout`, `book`, `reserve`, `pay`, `confirm`, `cancel`, `delete`, `purchase`, `buy`, `submit`. Individual server configurations may add further restrictions.
 
-Per-server `denylist_patterns` in the JSON config add additional server-specific blocks.
-
-To verify the denylist independently:
+Verify independently:
 
 ```bash
 python -m src.tool_policy
@@ -325,29 +279,30 @@ python -m src.tool_policy
 
 ---
 
-## What's NOT in this version
+## Roadmap
 
-- No hot-reload of MCP config while the agent is running (restart to pick up config changes)
-- No real order placement or table booking
-- No web/GUI frontend
-- No persistent memory across CLI sessions
-- No multi-user support
+- Hot-reload of MCP configuration (currently requires a restart)
+- Actual order placement or booking, behind an explicit, separately confirmed opt-in flow
+- A lightweight web interface
+- Cross-session memory
+- Multi-user support
 
 ---
 
 ## Troubleshooting
 
-**`ModuleNotFoundError: No module named 'mcp'`**
-→ Run `pip install -r requirements.txt` inside your virtualenv.
+| Symptom | Resolution |
+|---|---|
+| `ModuleNotFoundError: No module named 'mcp'` | Run `pip install -r requirements.txt` inside the virtual environment |
+| Calendar fails to connect | Check the `GOOGLE_OAUTH_CREDENTIALS` path and confirm the Calendar API is enabled |
+| Swiggy returns 401 | Delete `.secrets/swiggy_*_token.json` and re-run to trigger a fresh OTP flow |
+| Weather returns nothing | Confirm `mcp-weather-server` is installed; try `DEFAULT_CITY=London` to isolate the issue |
+| LLM response looks malformed in `decide_mode` | Set `LOG_LEVEL=DEBUG` and inspect the raw response; try a shorter query |
 
-**Calendar server fails to connect**
-→ Check that `GOOGLE_OAUTH_CREDENTIALS` points to a valid file and that the Google Calendar API is enabled in your GCP project.
+---
 
-**Swiggy server fails with 401**
-→ Delete `.secrets/swiggy_*_token.json` and re-run to trigger a fresh OTP auth.
+<div align="center">
 
-**Weather returns no data**
-→ Verify `mcp-weather-server` is installed (`pip install mcp-weather-server`). Try `DEFAULT_CITY=London` to rule out city-name issues.
+Built as a practical exploration of real MCP client integration — multiple transports, dynamic tool discovery, and safety enforced by architecture rather than instruction — using LangGraph and Groq.
 
-**LLM returns garbled JSON in `decide_mode`**
-→ Set `LOG_LEVEL=DEBUG` and check the raw LLM response. This sometimes happens with very long context; try a shorter query.
+</div>
