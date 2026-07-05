@@ -1,0 +1,40 @@
+{
+  "servers": [
+    {
+      "name": "calendar",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@nspady/google-calendar-mcp"],
+      "env": {
+        "GOOGLE_OAUTH_CREDENTIALS": "${GOOGLE_OAUTH_CREDENTIALS}",
+        "ENABLED_TOOLS": "list-events,search-events,get-freebusy,get-current-time"
+      }
+    },
+    {
+      "name": "weather",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "mcp_weather_server"]
+    },
+    {
+      "name": "swiggy_food",
+      "enabled": true,
+      "transport": "streamable-http",
+      "url": "${SWIGGY_FOOD_MCP_URL}",
+      "auth": "oauth_token_file",
+      "token_file": ".secrets/swiggy_food_token.json",
+      "denylist_patterns": ["place_order", "checkout", "add_to_cart", "confirm"]
+    },
+    {
+      "name": "swiggy_dineout",
+      "enabled": true,
+      "transport": "streamable-http",
+      "url": "${SWIGGY_DINEOUT_MCP_URL}",
+      "auth": "oauth_token_file",
+      "token_file": ".secrets/swiggy_dineout_token.json",
+      "denylist_patterns": ["book", "reserve", "confirm"]
+    }
+  ]
+}
